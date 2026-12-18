@@ -5,7 +5,6 @@ from viewport import Viewport, task_frame
 from combat import Guard
 from daily_vision import navigation, weekly_complete
 from hotel import Hotel, room
-from hotel_route import roster
 from quest import Quest, LABELS, MOVES
 from actions import Gate, perform, background_input, DEFAULTS, BasicAttack, background_combat
 from simple_combat import Setup
@@ -256,7 +255,7 @@ class Worker(QObject):
                         # The room HUD proves location, never the state of 辅助化解.
                         # Do not enter a fight with unchecked in-game defense.
                         gray=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY)
-                        if battle or room(gray) or roster(gray):
+                        if battle or room(gray):
                             attack.release()
                             hotel.interrupt()
                             setup.suspend()

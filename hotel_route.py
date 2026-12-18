@@ -29,23 +29,9 @@ def match(g,key,dx=0,dy=0):
     return q>.78 and roi[v:v+h,u:u+w].std()>.6*needle.std()
 
 
-def roster(g):
-    if match(g,'preset') and match(g,'main_badge'):
-        return 'preset'
-    if match(g,'roster') and match(g,'partners') and match(g,'team_rule'):
-        return 'team'
-    return ''
-
-
 def lit(g,key):
     x,y=T['xy_'+key]
     return match(g,key) and g[y:y+22,x-45:x-7].mean()>186
-
-
-def filled(g):
-    return (match(g,'leader') and lit(g,'register') and
-            all(not match(g,'empty',x-570) and g[580:613,x-16:x+16].std()>16
-                for x in (570,642,714)))
 
 
 def card_row(g,stage):
@@ -117,8 +103,6 @@ def doorway(img,g):
 
 class Route:
     def __init__(self):
-        self.team='open'
-        self.ack=False
         self.card=self.card_stage=''
         self.now=0.
         self.waiting=''
@@ -169,23 +153,6 @@ class Route:
             return Seen(PREFIX+'核对'+label,point=pt)
         self.pending=name
         return Seen(PREFIX+label,move,pt)
-
-    def arrange(self,g,page):
-        if page=='preset':
-            if self.team in ('applied','entered'):
-                return self.wait('等待推荐队伍生效')
-            for i in range(3):
-                if match(g,'apply',0,i*102):
-                    return self.propose('apply',f'应用推荐搭档第 {i+1} 组',(803,264+102*i))
-            return self.wait('当前没有可用推荐，请手动编队')
-        if self.team=='open':
-            return self.propose('preset','打开推荐搭档',(1136,539))
-        if self.team=='applied':
-            self.ack=self.ack or match(g,'success')
-            if self.ack and filled(g):
-                return self.propose('register','已确认四名角色，登记入住',(1140,660))
-            return self.wait('等待应用成功及四人编队')
-        return self.wait('等待推荐列表或入住')
 
     def navigate(self,img,g,now):
         # A shop/event can lead straight to another door without a battle in between.
@@ -252,12 +219,8 @@ class Route:
             self.cross_until=self.recover_at=0.
             self.back_steps=0
         if not stage:
-            page=roster(g)
-            self.in_menu=bool(page)
-            if page=='team' and self.team=='applied' and match(g,'success'):
-                self.ack=True
+            self.in_menu=False
         if now<self.until:return self.wait('等待界面更新')
-        if not stage and page:return self.arrange(g,page)
         if stage=='cards' and match(g,'recast') and match(g,'recast_hint'):
             if self.card!='recast' and match(g,'recast_arrow') and lit(g,'recast_ok'):
                 return self.propose('recast','确认当前催化剂重塑',(1146,660))
@@ -285,10 +248,7 @@ class Route:
     def record(self,move,now):
         name=self.pending
         if not name:return False
-        if name=='preset':self.team='list'
-        elif name=='apply':self.team='applied'
-        elif name=='register':self.team='entered'
-        elif name=='pick':
+        if name=='pick':
             self.card='picked'
             self.confirm_retries=0
         elif name=='confirm_retry':self.confirm_retries+=1

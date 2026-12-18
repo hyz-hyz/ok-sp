@@ -137,10 +137,10 @@ def trigger_pages(p,cfg):
         ('quest_fight','击敌任务普攻','仅处理有未完成击敌计数的战斗。')])
     p.hotel_delay=number(40,400,cfg['hotel_click_ms'],20,' ms')
     p.hotel_go=control(Icon.PLAY_SOLID,'运行任务',p.toggle_hotel,True)
-    p.hotel_status=add('hotel','在选角页或房间点「运行任务」，跟随「后台运行」设置。使用自动战斗前请在大世界完成简化模式检查。商店、事件和结算由你操作，F8 停止。',[
+    p.hotel_status=add('hotel','请先进入旅馆，把层级、难度和编队配置到「登记入住」（中途开始是「续订客房」）出现，再点「运行任务」。助手只识别并点击这个按钮，配置有问题请自己处理。跟随「后台运行」设置。商店、事件和结算由你操作，F8 停止。',[
         ('hotel_start','自动跑向沙漏并开战','对准蓝色或红色沙漏，分段靠近。确认「F 开启战斗」后按一次 F。'),
-        ('hotel_route','推荐编队和自动过门（测试）','需开启上方开战选项。应用首个可用推荐，三选一默认选首张，优先普通战斗门。'),
-        ('hotel_click_ms','点击延迟','编队和选卡后最少等待的时间。仍会核对两帧画面，漏点时可调高。')],p.hotel_delay,p.hotel_go)
+        ('hotel_route','自动选卡和过门（测试）','需开启上方开战选项。三选一默认选首张，优先普通战斗门。编队由你自己配置。'),
+        ('hotel_click_ms','点击延迟','点击进入旅馆、选卡和选门后最少等待的时间。仍会核对两帧画面，漏点时可调高。')],p.hotel_delay,p.hotel_go)
 
 
 def daily_page(p,cfg):

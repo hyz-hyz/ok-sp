@@ -4,7 +4,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from hotel_route import Route, T, roster
+from hotel_route import Route, T
 from hotel import Hotel
 from actions import DEFAULTS
 
@@ -36,35 +36,6 @@ class TestRoute(unittest.TestCase):
                 self.route.record(step.action,self.clock)
                 result.append((step.action,step.point))
         return result
-
-    def test_team_and_second_preset(self):
-        team=draw('roster','partners','team_rule','leader')
-        self.assertEqual(self.action(team),[('click',(2272,1078))])
-        self.assertFalse(self.action(team))
-        g=draw('preset','main_badge')
-        self.assertFalse(self.action(g))
-        put(g,'apply',dy=102)
-        self.assertEqual(self.action(g),[('click',(1606,732))])
-        self.assertFalse(self.action(g))
-        team[640:680,1040:1240]=230
-        put(team,'register')
-        team[580:613,550:731:2]=160
-        self.assertFalse(self.action(team))
-        put(team,'success')
-        empty=team.copy()
-        put(empty,'empty',144)
-        self.assertFalse(self.action(empty))
-        self.assertEqual(self.action(team),[('click',(2280,1320))])
-        self.assertFalse(self.action(team))
-
-    def test_disabled_and_missing_rule(self):
-        self.assertFalse(roster(draw('roster','partners')))
-        pic=cv2.cvtColor(draw('roster','partners','team_rule'),cv2.COLOR_GRAY2BGR)
-        for cfg in (DEFAULTS,dict(DEFAULTS,hotel=True,hotel_start=True),
-                    dict(DEFAULTS,hotel=True,hotel_route=True)):
-            hotel=Hotel()
-            for t in (0,.1,.2):
-                self.assertFalse(hotel.observe(pic,None,None,cfg,t).action)
 
     def test_select_only_recognized_three_card_page(self):
         g=draw('one','two','three')
@@ -128,26 +99,12 @@ class TestRoute(unittest.TestCase):
                     self.assertTrue(send.call_args.args[3]['background'])
                 else:send.assert_not_called()
 
-    def test_unverified_roster_waits_for_setup(self):
+    def test_checked_state_survives_restart(self):
+        # 简化模式核对只在切换窗口或重新开始后重做，暂停再恢复不重做。
         from worker import Worker
         w=Worker()
         cfg=dict(DEFAULTS,hotel=True,hotel_start=True,hotel_route=True,auto_combat=True)
         w.configure(cfg,True)
-        pic=cv2.cvtColor(draw('roster','partners','team_rule'),cv2.COLOR_GRAY2BGR)
-        counter=iter(range(5))
-        with patch('worker.Capture') as cam, patch('worker.Vision'), patch('worker.w') as win, \
-             patch('worker.is_game',return_value=True),patch('worker.locate',return_value=1), \
-             patch('worker.read_only',return_value=False),patch('worker.perform') as send, \
-             patch.object(w.exit,'wait',side_effect=lambda _:next(counter,5)==5), \
-             patch.object(w,'check_combat') as setup,patch('worker.Guard.observe',return_value=None):
-            win.GetForegroundWindow.return_value=1
-            win.IsIconic.return_value=False
-            cam.return_value.grab.return_value=pic
-            w.loop()
-            send.assert_not_called()
-            setup.assert_not_called()
-            self.assertIsNone(w.checked)
-            self.assertTrue(w.live)
         w.checked=1
         w.configure(cfg,False)
         w.configure(cfg,True)

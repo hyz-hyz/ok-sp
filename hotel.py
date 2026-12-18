@@ -12,6 +12,10 @@ with np.load(Path(__file__).with_name('hotel_hud.npz'),allow_pickle=False) as da
 MENU={'result':'退房离店','cards':'催化剂选择','gift':'礼宾卡选择','shop':'商店','buy':'补给商店',
       'doors':'选择下一个房间','lobby':'等待房间交互','start':'开启战斗','approach':'靠近沙漏'}
 PREFIX='希尔伯特旅馆 · '
+# Both start the same run: 登记入住 from the top, 续订客房 mid-way. They share
+# the same row as 终止并结算, so only an exact word match may be clicked.
+ENTRY=('登记入住','续订客房')
+ENTRY_THRESHOLD=.90
 
 
 def score(g,key):
@@ -159,6 +163,71 @@ class Approach:
         self.until=now+.10
 
 
+def entry(v,img):
+    """Locate the start button. Returns (word, (x, y)) or None.
+
+    The page is recognised by its button alone: a configured level, difficulty
+    and team all end up as 登记入住, and a half-finished run offers 续订客房.
+    Anything else means the player still has something to configure.
+    """
+    if v is None or img is None:return None
+    words=v.words(img,0,0,img.shape[1],img.shape[0],ENTRY_THRESHOLD)
+    hits=[(t,x,y) for t,x,y in words if t in ENTRY]
+    if len(hits)!=1:return None
+    return hits[0][0],hits[0][1:]
+
+
+class Entry:
+    """Wait for the start button, click it once, then hand over to room().
+
+    The click is latched for the rest of the session. Repeated frames, capture
+    gaps and Hotel.interrupt() must never press it a second time, because the
+    room HUD can stay unrecognised after a successful click and a second press
+    would restart the run. A future loop that plays several runs must clear the
+    latch from the checkout (result) stage; this module deliberately has no way
+    to reset it.
+    """
+    SETTLE=1.5
+    PROBE=3.
+
+    def __init__(self):
+        self.at=self.probed=-100.
+        self.clicked=False
+        self.word=self.label=''
+        self.target=None
+
+    def interrupt(self):
+        # Timers only. The latch survives, see the class docstring. probed is
+        # left alone because Hotel.interrupt() fires on every frame gap wider
+        # than 0.52 s, and a full-frame OCR itself takes longer than that.
+        self.at=-100.
+
+    def observe(self,img,v,now):
+        if self.clicked:return Seen(PREFIX+self.word+' · 已点击进入')
+        if now-self.at<self.SETTLE:return Seen(PREFIX+self.word+' · 等待进入房间')
+        # A full-frame OCR costs 1-3 seconds, and the worker drops any action
+        # from a frame older than 0.4 s. Report the located button on the frame
+        # after the scan, so the click carries a fresh timestamp.
+        if self.target is not None:
+            word,point=self.target
+            self.target=None
+            return Seen(PREFIX+word,'click',(point[0]*2,point[1]*2))
+        if now-self.probed<self.PROBE:
+            return Seen(PREFIX+self.label or '请先把层级、难度和编队配置到「登记入住」按钮出现')
+        self.probed=now
+        found=entry(v,img)
+        if not found:
+            self.label='请先把层级、难度和编队配置到「登记入住」按钮出现'
+            return Seen(PREFIX+self.label)
+        self.word=self.label=found[0]
+        self.target=found
+        return Seen(PREFIX+found[0]+' · 已识别')
+
+    def record(self,now):
+        self.clicked=True
+        self.at=now
+
+
 class Hotel:
     def __init__(self):
         self.verified_until=-100.
@@ -171,10 +240,12 @@ class Hotel:
         self.changed=0.
         self.last_valid=-100.
         self.route=Route()
+        self.entry=Entry()
         self.interrupt()
 
     def interrupt(self):
         self.route.interrupt()
+        self.entry.interrupt()
         self.hits=self.start_hits=self.result_hits=0
         self.path.last=None
         self.last_frame=self.read_at=-100.
@@ -207,6 +278,11 @@ class Hotel:
                 self.kind=''
                 self.count=None
                 self.read_at=-100.
+            if cfg.get('hotel') and cfg.get('hotel_start') and cfg.get('hotel_route') and not stage:
+                # No room HUD means the run has not started yet. The start button
+                # is the only proof of a configured level, difficulty and team.
+                start=self.entry.observe(img,v,now)
+                if start:return start
             if cfg.get('hotel_route') and cfg.get('hotel_start') and cfg.get('hotel'):
                 self.route.click_ms=cfg.get('hotel_click_ms',100)
                 route=self.route.observe(img,g,stage,now)
@@ -271,6 +347,13 @@ class Hotel:
         return Seen(label+' · 普攻','attack')
 
     def record(self,seen,now):
+        if seen.action=='click' and any(seen.label.startswith(PREFIX+w) for w in ENTRY):
+            # The start button was pressed. Stop watching it and let room() take over.
+            # Checked before route.record because a stale route.pending from an
+            # earlier card page would otherwise swallow this click.
+            self.entry.record(now)
+            self.last_frame=now
+            return
         if self.route.record(seen.action,now):
             # A walk itself takes 460 ms. Measure capture gaps from mouse/key release.
             self.last_frame=now
