@@ -1,0 +1,49 @@
+name: mirrorchyan_release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        default: ''
+        required: false
+      artifact:
+        description: Upload both on release, or select one to backfill an existing tag
+        type: choice
+        options: [both, setup, zip]
+        default: both
+
+jobs:
+  mirrorchyan:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'Els00Qan' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The HTTP installer for new installs from the Mirror酱 page.
+          - artifact: setup
+            filename: 'ok-sp-win32-Standard-setup-*-http-update.exe'
+            os: win
+            arch: x64
+          # The full ZIP: installed copies download their updates from this resource.
+          - artifact: zip
+            filename: 'ok-sp-win32-Standard-full-*.zip'
+            os: ''
+            arch: ''
+
+    steps:
+      - uses: MirrorChyan/uploading-action@v1
+        if: inputs.artifact == 'both' || inputs.artifact == matrix.artifact
+        with:
+          filetype: latest-release
+          filename: ${{ matrix.filename }}
+          mirrorchyan_rid: ok-sp
+          tag: ${{ inputs.tag }}
+
+          os: ${{ matrix.os }}
+          arch: ${{ matrix.arch }}
+
+          owner: Els00Qan
+          repo: ok-sp
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          upload_token: ${{ secrets.MirrorChyanUploadToken }}

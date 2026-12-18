@@ -1,0 +1,722 @@
+"""One-shot Silver Palace startup. Never type, authenticate or dismiss generic dialogs."""
+from dataclasses import dataclass
+from pathlib import Path
+from math import ceil
+import re
+import subprocess
+import threading
+import time
+
+import numpy as np
+import pythoncom
+from win32com.shell import shell, shellcon
+from PySide6.QtCore import QObject, Signal
+from screen import (Capture, cv2, is_game, locate, psutil,
+                    read_only, w, win32api, win32process)
+from actions import down, send, wc
+from simple_combat import page
+from vision import Vision
+from viewport import Viewport, client_point, game_frame, physical_shape, task_frame
+
+GAME='silverpalaceclient-win64-shipping.exe'
+LAUNCHER='silverpalacelaunchercn.exe'
+CARDS=('monthly','monthly_close')
+BUTTONS={'start','enter','confirm','reward',*CARDS}
+CONTINUE='点击空白处继续'
+with np.load(Path(__file__).with_name('entry_hud.npz'),allow_pickle=False) as hud:
+    # The supplied 212 x 36 lettering is normally half-size on the 720p HUD.
+    REWARD_LABELS=tuple(cv2.resize(hud['blank'],None,fx=s,fy=s,interpolation=cv2.INTER_AREA)
+                        for s in (.5,.667,1.,.75,.4,.333,.55,.6,.8,.45))
+AUTH='需要手动登录 · 请完成账号或验证操作，正在持续识别'
+SAVED_LOGIN='请手动点击「一键登录」 · 正在持续识别，登录后自动继续'
+LOGIN_HINTS={'auth':AUTH,'saved_login':SAVED_LOGIN}
+STAGE_NAMES={'auth':'账号登录或验证','saved_login':'已有账号 · 等待手动一键登录',
+             'enter':'已登录 · 点击进入游戏','monthly':'小月卡 · 点击领取',
+             'monthly_close':'小月卡 · 点击空白区域关闭',
+             'reward':'奖励页 · 点击空白处继续','resources':'资源下载或校验',
+             'loading':'游戏加载中','connecting':'正在连接服务器','confirm':'游戏更新完成',
+             'review':'协议或异常提示 · 请手动检查'}
+PERMISSION='仅可识别 · 游戏或启动器权限较高，请以相同权限运行 OK-SP'
+STOP='已停止进入游戏'
+READY='已进入大世界 · 任务完成'
+WAIT='正在识别登录、月卡或日常任务进度 · 未确认页面时不会点击'
+WORLD_GRACE=8.  # The world HUD can precede the login overlay by several seconds.
+RESTART_GRACE=90.
+ENTRY=re.compile(r'(?:请)?(?:点击|轻触)?(?:屏幕|任意位置|任意处)?(?:进入游戏|开始游戏|进入白银之城|进入|开始|继续)')
+ACCOUNT=re.compile('密码|验证码|扫码|二维码|登录账号|账号登录|帐号登录|手机登录|手机号|短信登录|实名|人脸验证|扫码登陆|通行证登录|切换登录方式|[+]86')
+REVIEW=re.compile('隐私政策|用户协议|同意并|服务条款|年龄确认|更新失败|网络错误|切换服务器|重新下载|卸载游戏')
+
+
+def official(path):
+    if not path:return False
+    root=Path(path).parent
+    return (Path(path).name.lower()=='launcher.exe' and root.name.lower()=='silverpalacelaunchercn'
+            and Path(path).is_file() and (root/'Silver Palace'/'SilverPalaceClient.exe').is_file()
+            and any(root.glob('*/SilverPalaceLauncherCN.exe')))
+
+
+def discover():
+    """Read the launcher target, never run shortcut arguments."""
+    for folder in (shellcon.CSIDL_DESKTOPDIRECTORY,shellcon.CSIDL_COMMON_DESKTOPDIRECTORY):
+        try:
+            link=Path(shell.SHGetFolderPath(0,folder,None,0))/'白银之城.lnk'
+            if not link.is_file():continue
+            shortcut=pythoncom.CoCreateInstance(shell.CLSID_ShellLink,None,pythoncom.CLSCTX_INPROC_SERVER,shell.IID_IShellLink)
+            shortcut.QueryInterface(pythoncom.IID_IPersistFile).Load(str(link))
+            path=shortcut.GetPath(0)[0]
+            if official(path):return path
+        except (OSError,pythoncom.com_error):
+            continue
+    return ''
+
+
+@dataclass(frozen=True)
+class Cue:
+    kind:str
+    point:tuple=()
+    monthly_days:str=''
+    stage:str=''
+
+    def matches(self,other):
+        return (self.kind==other.kind and self.stage==other.stage and self.monthly_days==other.monthly_days
+                and len(self.point)==len(other.point)
+                and all(abs(a-b)<=8 for a,b in zip(self.point,other.point)))
+
+
+def reward_label(g):
+    """Look for the complete seven-character instruction, even over a visible HUD."""
+    roi=g[235:716,190:1090]
+    best=0.
+    point=()
+    for label in REWARD_LABELS:
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(roi,label,cv2.TM_CCOEFF_NORMED))
+        if score<.54 or score<=best:continue
+        h,w=label.shape
+        patch=roi[y:y+h,x:x+w]
+        if patch.std()<label.std()*.39:continue
+        # Similar prompts can share the prefix. Require the final two glyphs too.
+        cut=round(w*5/7)
+        tail=cv2.matchTemplate(patch[:,cut:],label[:,cut:],cv2.TM_CCOEFF_NORMED)[0,0]
+        if tail<.50:continue
+        best=score
+        point=(190+x+w//2,235+y+h//2)
+    return point,best
+
+
+def classify(rows,launcher=False,reward=(),*,read_title=None):
+    """OCR centres use 1280 x 720 coordinates. Only positive matches can click."""
+    rows=[(re.sub(r'\s+','',s),x,y) for s,x,y in rows]
+    words=''.join(s for s,_,_ in rows)
+    def one(pattern,x1,y1,x2,y2):
+        pts=[(x,y) for s,x,y in rows if x1<=x<=x2 and y1<=y<=y2 and re.fullmatch(pattern,s)]
+        return pts[0] if len(pts)==1 else ()
+    if ACCOUNT.search(words):return Cue('auth')
+    if REVIEW.search(words):return Cue('review')
+    # Some OCR passes drop the initial horizontal stroke in 一键登录.
+    # Both labels must be in the account panel. Never return a click point.
+    if (not launcher and one('一?键登[录陆]',588,432,692,475)
+            and one('登[录陆]其他[账帐]号',560,477,720,513)):
+        return Cue('saved_login')
+    if any(s in ('登录','登陆','立即登录','一键登录','注册','登录其他账号','登录其他帐号') for s,_,_ in rows):
+        return Cue('auth')
+    if launcher:
+        if re.search('游戏运行中|正在启动|下载中|更新中|正在更新|校验中',words):return Cue('busy')
+        btn=one('启动游戏|开始游戏|进入游戏',955,510,1240,654)
+        return Cue('start',btn) if btn else Cue('idle')
+    if one('提示',565,224,717,297) and one('更新已完成[，,]?请重新启动游戏[。!！]?',433,325,849,390):
+        btn=one('确认',583,448,705,498)
+        if btn:return Cue('confirm',btn)
+    if re.search('提示|确认|取消|是否|退出游戏[？?]|选择角色|创建角色|切换账号登录|重试|删除角色',words.replace('适龄提示','')):
+        return Cue('idle')
+    if re.search('资源下载并解压|(?:校验|检查)资源完整性|资源校验中|正在检查更新|检查资源更新|正在更新资源',words):
+        return Cue('resources')
+    if re.search('正在加载|载入中|加载中|正在编译着色器',words) or one('重归白银城',15,584,219,680):
+        return Cue('loading')
+    if one('(?:正在)?连接中[.。…]*|连接成功',500,78,780,135):return Cue('connecting')
+    if re.search('购买|支付|充值|续费|订阅|扣除|消耗|兑换|解锁|重新挑战|放弃|选择奖励|营业完成|营业失败|经营评分|完成订单数量',words):
+        return Cue('idle')
+    if '点击领取' in words or '点击空白区域关闭' in words:
+        days=[match[1] for s,x,y in rows if 575<=x<=737 and 174<=y<=225
+              and (match:=re.fullmatch(r'剩余天数[:：]?([0-9]{1,4})天?',s))]
+        # The post-claim card retains the same artwork and remaining days.
+        # Only the footer distinguishes it from the pending claim.
+        if len(days)!=1 or CONTINUE in words or reward:return Cue('idle')
+        if words.count('点击领取')+words.count('点击空白区域关闭')!=1:return Cue('idle')
+        for kind,label in (('monthly','点击领取'),('monthly_close','点击空白区域关闭')):
+            point=one(label,582,539,698,592)
+            if point:return Cue(kind,point,days[0])
+        return Cue('idle')
+    prompt=one(CONTINUE,215,240,1065,710)
+    if reward or prompt:
+        if reward and prompt and any(abs(a-b)>20 for a,b in zip(reward,prompt)):
+            return Cue('idle')
+        return Cue('reward',reward or prompt)
+    # The CN title screen has an English caption, often split into 2–3 OCR boxes.
+    if (one('登出',1190,287,1275,337) and one('公告',1190,159,1275,203)
+            and one('设置',1190,224,1275,269)):
+        def caption(tokens):
+            parts=sorted((x,s) for s,x,y in tokens if 470<=x<=810 and 487<=y<=530)
+            return ''.join(s for _,s in parts).replace(' ','').upper()
+        # Full-frame OCR sometimes drops TO. Require the complete caption even
+        # on retry and never act on the side menu alone.
+        if caption(rows)=='CLICKTOSTART' or (read_title and caption(read_title())=='CLICKTOSTART'):
+            return Cue('enter',(640,509))
+    btn=one(ENTRY,275,414,1205,693)
+    if btn:
+        # A plain start button inside an event is not sufficient.
+        text=next(s for s,x,y in rows if (x,y)==btn)
+        if text in ('继续','进入','开始'):return Cue('idle')
+        if '白银之城' in words or re.search('服务器|区服|切换账号|切换帐号|选择大区|版本号|健康游戏忠告',words) or (
+                440<=btn[0]<=840 and btn[1]>505 and text in ('点击进入游戏','点击屏幕进入游戏','点击任意位置进入游戏','点击任意处进入游戏','点击屏幕进入','点击任意位置进入','点击任意处进入')):
+            return Cue('enter',btn)
+    return Cue('idle')
+
+
+def recognize(img,launcher,reader):
+    if img is None:return Cue('idle')
+    h,width=img.shape[:2]
+    if launcher:
+        if width<900 or h<500 or abs(width/h-16/9)>.09:return Cue('idle')
+    else:
+        try:img=game_frame(img)
+        except ValueError:return Cue('idle')
+    small=cv2.resize(img,(1280,720),interpolation=cv2.INTER_AREA) if launcher else task_frame(img)
+    if not launcher:
+        g=cv2.cvtColor(small,cv2.COLOR_BGR2GRAY)
+        point,score=reward_label(g)
+        state=page(g)
+        if not point and state=='world':return Cue('world')
+        # When the upper shortcuts collapse, only the Alt key remains. Do not
+        # treat the Alt key on a title screen or an isolated Tab hint as entry.
+        from daily_vision import world_key
+        if not point and not state and world_key(g,'mini_tab') and world_key(g,'mini_h'):
+            if world_key(g,'mini_alt'):return Cue('world')
+            alt=reader.words(small,1196,53,1252,86,.75,4)
+            if any(s.strip().lower()=='alt' and 1207<=x<=1244 and 58<=y<=80 for s,x,y in alt):
+                return Cue('world')
+        center=reader.words(small,350,200,930,513,.82,1.75)
+        decision=classify(center)
+        if decision.kind in ('confirm','auth','saved_login','review'):return decision
+        if point:
+            x,y=point
+            local=reader.words(small,x-153,max(0,y-37),x+153,min(720,y+37),.75,2)
+            phrase=''.join(re.sub(r'\s+','',s) for s,u,v in sorted(local,key=lambda row:row[1])
+                           if abs(v-y)<18 and abs(u-x)<125)
+            # A strong font match survives blinking text even without a legible OCR result.
+            if phrase==CONTINUE or (score>=.78 and not re.search('关闭|退出|领取|确认',phrase)):
+                rows=reader.words(small,0,0,1280,720,.79)
+                return classify(rows+center,reward=point)
+    return classify(reader.words(small,0,0,1280,720,.79),launcher,
+                    read_title=lambda:reader.words(small,466,478,815,542,.78,2.5))
+
+
+class Flow:
+    """Require two matching frames. Only persistent entry and reward prompts may retry once."""
+    def __init__(self):
+        self.previous=None
+        self.used=set()
+        self.pending_enter=None
+        self.monthly_time=None
+        self.reward_clicks=0
+        self.reward_time=0.
+        self.restarted=False
+        self.wait_exit=None
+        self.wait_spawn=0.
+        self.exited_at=None
+
+    def stable(self,identity,cue):
+        previous=self.previous
+        self.previous=(identity,cue)
+        if cue.kind in ('loading','connecting','resources','world',*CARDS,'reward','confirm','resume'):
+            self.pending_enter=None
+        if not previous or previous[0]!=identity:return False
+        return previous[1].matches(cue)
+
+    def mark(self,identity,action,now,point=()):
+        if action=='enter':
+            self.pending_enter=None if (identity,action) in self.used else (identity,point,now)
+        self.previous=None
+        self.used.add((identity,action))
+        if action in CARDS:self.monthly_time=now
+        if action=='reward':
+            self.reward_clicks+=1
+            self.reward_time=now
+        if action=='confirm':
+            self.restarted=True
+            self.wait_exit=identity[1],now
+        if action=='start':self.wait_spawn=now+70
+
+    def can_send(self,identity,cue):
+        if cue.kind=='enter' and self.pending_enter:
+            who,point,when=self.pending_enter
+            return (who==identity and time.monotonic()-when>=5 and len(point)==len(cue.point)==2
+                    and all(abs(a-b)<=8 for a,b in zip(point,cue.point)))
+        if cue.kind=='monthly':return self.monthly_time is None
+        if cue.kind=='reward':
+            return self.reward_clicks<2 and (not self.reward_clicks or time.monotonic()-self.reward_time>=2.)
+        return (cue.kind in BUTTONS and (identity,cue.kind) not in self.used
+                and not (cue.kind=='confirm' and self.restarted))
+
+
+def game_pids():
+    return {p.pid for p in psutil.process_iter(['name']) if (p.info.get('name') or '').lower()==GAME}
+
+
+def multiple_game_windows():
+    windows=[]
+    w.EnumWindows(lambda h,_:windows.append(h) if is_game(h) else None,None)
+    return len(windows)>1
+
+
+def is_launcher(hwnd,path):
+    try:
+        if not (path and w.IsWindowVisible(hwnd) and w.GetWindowText(hwnd).strip()=='白银之城'):return False
+        proc=psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1])
+        return proc.name().lower()==LAUNCHER and Path(proc.exe()).resolve().parent.parent==Path(path).resolve().parent
+    except (psutil.Error,w.error,OSError):return False
+
+
+def launcher_window(path):
+    found=[]
+    w.EnumWindows(lambda h,_:found.append(h) if is_launcher(h,path) else None,None)
+    if len(found)>1:raise RuntimeError('发现多个启动器窗口，请只保留一个')
+    return found[0] if found else 0
+
+
+def owner(h):
+    return h,win32process.GetWindowThreadProcessId(h)[1]
+
+
+def focus(h):
+    if w.IsIconic(h):w.ShowWindow(h,9)
+    if w.GetForegroundWindow()!=h:
+        try:w.SetForegroundWindow(h)
+        except w.error:pass
+    return w.GetForegroundWindow()==h
+
+
+def pressed():
+    return any(down(k) for k in (1,2,4,16,17,18,91,92,0x77))
+
+
+def click(identity,point,shape,stop,valid,background=False,*,idle_cursor=None):
+    h=identity[0]
+    height,width=physical_shape(shape)
+    def safe():
+        return (not stop.is_set() and valid(h) and owner(h)==identity and not read_only(h)
+                and (w.GetForegroundWindow()!=h)==background and not w.IsIconic(h) and w.IsWindowEnabled(h)
+                and not down(0x77) and (background or not pressed())
+                and w.GetClientRect(h)==(0,0,width,height))
+    if not safe():return False
+    x,y=client_point(shape,(point[0]*2,point[1]*2))
+    if not (0<=x<width and 0<=y<height):return False
+    if background:
+        # Never send desktop input to an unrelated foreground application.
+        pos=(y<<16)|x
+        if isinstance(shape,Viewport):
+            w.PostMessage(h,wc.WM_ACTIVATE,wc.WA_ACTIVE,0)
+            if not safe():return False
+        w.PostMessage(h,wc.WM_MOUSEMOVE,0,pos)
+        if stop.wait(.07) or not safe():return False
+        w.PostMessage(h,wc.WM_LBUTTONDOWN,wc.MK_LBUTTON,pos)
+        try:stop.wait(.085)
+        finally:
+            if w.IsWindow(h) and owner(h)==identity:
+                w.PostMessage(h,wc.WM_LBUTTONUP,0,pos)
+        return True
+    pos=w.ClientToScreen(h,(x,y))
+    if w.WindowFromPoint(pos)!=h:return False
+    old=w.GetCursorPos()
+    if idle_cursor is not None and (old!=idle_cursor or pressed() or not safe()):return False
+    try:
+        win32api.SetCursorPos(pos)
+        if stop.wait(.07) or not safe() or w.GetCursorPos()!=pos or w.WindowFromPoint(pos)!=h:return False
+        send('click',False)
+        try:stop.wait(.10 if idle_cursor is not None else .065)
+        finally:send('click',True)
+        if idle_cursor is not None:stop.wait(.12)
+        return True
+    finally:
+        if w.GetCursorPos()==pos and (idle_cursor is None or not down(1)):win32api.SetCursorPos(old)
+
+
+def retry_monthly(identity,cue,layout,stop,refresh):
+    """Only a verified missed monthly claim may borrow focus for one real click."""
+    h=identity[0]
+    original=w.GetForegroundWindow()
+    if not original or original==h or cue.kind not in CARDS or not cue.monthly_days:return 'changed'
+    previous=owner(original)
+    old=w.GetCursorPos()
+    last_input=win32api.GetLastInputInfo()
+    def ready():
+        return (not stop.is_set() and not pressed() and is_game(h) and owner(h)==identity
+                and not read_only(h) and not w.IsIconic(h) and w.IsWindowEnabled(h)
+                and w.GetClientRect(h)==(0,0,layout.width,layout.height))
+    def idle():
+        return w.GetCursorPos()==old and last_input==win32api.GetLastInputInfo()
+    if pressed() or stop.wait(.35) or not idle():return 'busy'
+    if not ready() or w.GetForegroundWindow()!=original or owner(original)!=previous:return 'changed'
+    result='changed'
+    try:
+        try:w.SetForegroundWindow(h)
+        except w.error:pass
+        if stop.wait(.18) or not ready():return 'changed'
+        if w.GetForegroundWindow()!=h:return 'focus'
+        # An activation may bring up a different page. Re-read it before any mouse move.
+        if not idle() or not refresh() or not idle() or not ready():return 'changed'
+        if click(identity,cue.point,layout,stop,is_game,idle_cursor=old):
+            result='sent'
+    finally:
+        # A third window taking focus belongs to the user. Never pull it back.
+        if (w.GetForegroundWindow()==h and w.IsWindow(original) and not w.IsIconic(original)
+                and owner(original)==previous and owner(h)==identity):
+            try:w.SetForegroundWindow(original)
+            except w.error:pass
+            if result=='sent' and w.GetForegroundWindow()==h:result='restore'
+    return result
+
+
+def config_error(rows,width,height):
+    # Only the launcher's own -25 information dialog, never an account prompt.
+    if len(rows)!=3 or rows[0][0]!='获取配置异常':return
+    if not re.fullmatch(r'请稍后重试或联系客服[。.]?[(（]-25[)）]',rows[1][0]):return
+    text,x,y=rows[2]
+    if text=='好的' and .4*width<x<.6*width and .75*height<y<.91*height:
+        return round(x*1280/width),round(y*720/height)
+
+
+def dismiss_config_error(parent,path,stop):
+    if not is_launcher(parent,path):return False
+    h=w.GetForegroundWindow()
+    def valid(k):
+        return (is_launcher(parent,path) and w.GetWindow(k,4)==parent and
+                owner(k)[1]==owner(parent)[1] and w.GetForegroundWindow()==k)
+    if not h or not valid(h) or read_only(h):return False
+    identity=owner(h)
+    cap=Capture(validator=valid)
+    try:
+        img=cap.grab(h)
+        height,width=img.shape[:2]
+        if not 1.45<width/height<1.65:return False
+        reader=Vision()
+        point=config_error(reader.words(img,0,0,width,height,.78,2),width,height)
+        if not point or stop.wait(.08):return False
+        fresh=cap.grab(h)
+        if img.shape!=fresh.shape:return False
+        confirm=config_error(reader.words(fresh,0,0,width,height,.78,2),width,height)
+        if not confirm or max(abs(a-b) for a,b in zip(confirm,point))>6:return False
+        return click(identity,confirm,img.shape,stop,valid)
+    except RuntimeError:
+        return False
+    finally:cap.close()
+
+
+class Entry(QObject):
+    progress=Signal(str)
+    login_required=Signal()
+    finished=Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.stop=threading.Event()
+        self.thread=None
+
+    def start(self,path,folder):
+        if self.thread and self.thread.is_alive():return
+        self.stop.clear()
+        self.thread=threading.Thread(target=self.run,args=(path,folder),name='SP-entry',daemon=True)
+        self.thread.start()
+
+    def stopped(self):return STOP
+
+    def detect(self,img,launcher,reader):
+        return recognize(img,launcher,reader)
+
+    def run(self,path,folder):
+        pythoncom.CoInitialize()
+        try:
+            result=self.loop(path,folder)
+        except (w.error,psutil.Error,PermissionError):
+            result='窗口已变化或权限不足，请核对游戏与助手的权限'
+        except RuntimeError as exc:
+            result=str(exc)[:90]
+        except Exception as exc:
+            result='进入游戏中止 · '+type(exc).__name__
+        finally:
+            pythoncom.CoUninitialize()
+        self.finished.emit(self.stopped() if self.stop.is_set() else result)
+
+    def loop(self,path,folder):
+        background=getattr(getattr(self,'plan',None),'background',False)
+        valid_path=path if official(path) else discover()
+        valid_launcher=lambda h:is_launcher(h,valid_path)
+        cams=(Capture(),Capture(validator=valid_launcher))
+        flow=Flow()
+        pending_card=None
+        card_retried=set()
+        allow_start=getattr(getattr(self,'plan',None),'launch',True)
+        previous_layout=None
+        last=''
+        def show(text):
+            nonlocal last
+            if text!=last:
+                last=text
+                self.progress.emit(text)
+        show('正在检查游戏和官方启动器')
+        reader=None
+        opened=False
+        started=time.monotonic()
+        deadline=started+300
+        loading_limit=started+1200
+        overlap_since=None
+        focus_tried=set()
+        manual_login=None
+        retried_config=False
+        config_check=0.
+        watch=None
+        snapshots=set()
+        world_since=None
+        def save(stage,img):
+            # Only the known update and loading screens, never login or the desktop.
+            if not folder or stage in snapshots:return
+            try:
+                folder.mkdir(exist_ok=True,parents=True)
+                small=cv2.resize(img,(1280,720),interpolation=cv2.INTER_AREA)
+                if stage=='confirm':
+                    small=small[210:525,340:940]
+                else:
+                    small[:70]=0
+                    small[660:]=0
+                ok,data=cv2.imencode('.jpg',small,[cv2.IMWRITE_JPEG_QUALITY,89])
+                if ok:
+                    data.tofile(folder/(stage+'.jpg'))
+                    snapshots.add(stage)
+            except OSError:
+                show('未能保存加载样本，继续识别')
+        try:
+            while not self.stop.wait(.23):
+                now=time.monotonic()
+                if now>=deadline:return '等待进入游戏超时 · 已停止'
+                if down(0x77):return STOP
+                pids=game_pids()
+                if len(pids)>1:
+                    # Closed clients may linger after a patch. Do not focus,
+                    # launch or click until only one process remains.
+                    if multiple_game_windows():return '发现多个游戏窗口，请只保留一个'
+                    if overlap_since is None:overlap_since=now
+                    if now-overlap_since>=RESTART_GRACE:return '多个游戏进程仍未退出，已停止'
+                    flow.previous=None
+                    show('等待旧游戏进程退出，暂不操作')
+                    continue
+                overlap_since=None
+                if flow.wait_exit:
+                    pid,when=flow.wait_exit
+                    if pid in pids:
+                        if now-when>RESTART_GRACE:return '已点击更新确认，但旧客户端没有退出'
+                        show('已确认更新 · 等待旧客户端退出')
+                        continue
+                    cams[0].close()
+                    flow.wait_exit=None
+                    flow.exited_at=now
+                    flow.wait_spawn=0
+                    flow.used.clear()
+                    flow.pending_enter=None
+                    focus_tried.clear()
+                    opened=False
+                if watch and now>watch[0]:return watch[1]
+                h=locate()
+                launcher=not h
+                if launcher and not allow_start:return '请先打开游戏，或勾选启动游戏'
+                if h:
+                    flow.wait_spawn=0
+                    if watch and watch[2]=='start':watch=None
+                elif pids or now<flow.wait_spawn:
+                    flow.previous=None
+                    show('等待游戏窗口出现或还原')
+                    continue
+                elif flow.exited_at and now-flow.exited_at<10:
+                    show('等待游戏自行重启')
+                    continue
+                else:
+                    if watch and watch[2]=='enter':return '进入游戏时客户端已关闭，已停止'
+                    if not valid_path:return '未找到官方启动器，请在「设置 → 游戏启动器」选择 Launcher.exe'
+                    h=launcher_window(valid_path)
+                    if not h:
+                        flow.previous=None
+                        if not opened:
+                            if not official(valid_path):return '官方启动器路径已改变'
+                            if self.stop.is_set():return STOP
+                            show('打开白银之城官方启动器')
+                            try:
+                                subprocess.Popen([valid_path,'--from-shortcut'],cwd=str(Path(valid_path).parent))
+                            except OSError as exc:
+                                if getattr(exc,'winerror',0)==740:return PERMISSION
+                                return '启动器未能打开，请核对安装路径'
+                            opened=True
+                        else:show('等待官方启动器')
+                        continue
+                valid=valid_launcher if launcher else is_game
+                identity=owner(h)
+                if read_only(h):return PERMISSION
+                if launcher and w.GetForegroundWindow()!=h and now>config_check:
+                    config_check=now+2.
+                    if retried_config:
+                        modal=w.GetForegroundWindow()
+                        if modal and w.GetWindow(modal,4)==h and owner(modal)[1]==identity[1]:
+                            return '重试后启动器再次出现弹窗，已停止，请检查启动器'
+                    elif dismiss_config_error(h,valid_path,self.stop):
+                        retried_config=True
+                        show('启动器获取配置异常（-25），已确认一次，等待重新连接')
+                        flow.previous=None
+                        continue
+                if not background and identity not in focus_tried:
+                    focus_tried.add(identity)
+                    focus(h)
+                    flow.previous=None
+                    continue
+                bg=w.GetForegroundWindow()!=h
+                if not valid(h) or (bg and not background) or w.IsIconic(h):
+                    flow.previous=None
+                    show('切回官方启动器后继续' if launcher else '日常暂停 · 请切回游戏窗口，导航需要前台')
+                    continue
+                if reader is None:reader=Vision()
+                try:
+                    img=cams[launcher].grab(h)
+                except RuntimeError:
+                    flow.previous=None
+                    show('等待有效窗口画面')
+                    continue
+                captured=time.monotonic()
+                layout=img.shape if launcher else Viewport.detect(img)
+                if layout!=previous_layout:
+                    flow.previous=None
+                    previous_layout=layout
+                if not launcher:img=layout.frame(img)
+                cue=self.detect(img,launcher,reader)
+                if self.stop.is_set():return STOP
+                if not valid(h) or (w.GetForegroundWindow()!=h)!=bg or owner(h)!=identity or w.IsIconic(h):
+                    flow.previous=None
+                    continue
+                if pending_card and (not bg or pending_card[:2]!=(identity,layout)
+                                     or not pending_card[2].matches(cue)):
+                    pending_card=None
+                if cue.kind in LOGIN_HINTS:
+                    if manual_login!=identity:
+                        manual_login=identity
+                        self.login_required.emit()
+                        show(LOGIN_HINTS[cue.kind])
+                    elif cue.kind=='saved_login':show(SAVED_LOGIN)
+                    # The wait belongs to the user, not to the last launch click.
+                    watch=None
+                    flow.previous=None
+                    flow.pending_enter=None
+                    flow.used.discard((identity,'enter'))
+                    world_since=None
+                    deadline=time.monotonic()+300
+                    loading_limit=deadline+900
+                    continue
+                if cue.kind=='manual_reward':return '月卡自动处理已关闭，需要手动领取或继续，任务已停止'
+                if cue.kind=='review':return '需要手动确认协议、验证或异常提示，已停止'
+                stable=flow.stable(identity,cue)
+                now=time.monotonic()
+                if not stable:
+                    world_since=now if cue.kind=='world' else None
+                    continue
+                if manual_login:
+                    if cue.kind in ('idle','busy'):continue
+                    manual_login=None
+                    show('已离开登录页 · 继续识别游戏')
+                if cue.kind=='resume':return READY
+                if cue.kind=='world':
+                    remaining=ceil(WORLD_GRACE-(now-world_since))
+                    if not flow.reward_clicks and flow.monthly_time is None and remaining>0:
+                        show(f'已进入大世界 · 检查小月卡提示，剩余 {remaining} 秒')
+                        continue
+                    if flow.monthly_time is not None:show('已离开小月卡页，已回到大世界')
+                    else:show('已关闭奖励提示，已回到大世界' if flow.reward_clicks else '未检测到小月卡提示，继续日常')
+                    return READY
+                if cue.kind=='reward' and flow.reward_clicks>=2 and now-flow.reward_time>4:
+                    return '需要手动继续 · 奖励提示仍在，已停止重复点击'
+                if cue.kind in CARDS and not flow.can_send(identity,cue):
+                    elapsed=now-flow.monthly_time
+                    if elapsed>8:
+                        name='领取' if cue.kind=='monthly' else '关闭'
+                        return f'需要手动检查 · 小月卡{name}页仍在，已停止重复点击'
+                    if pending_card and elapsed>=2 and now-captured<=1.3:
+                        def refresh_card():
+                            try:raw=cams[0].grab(h)
+                            except RuntimeError:return False
+                            if Viewport.detect(raw)!=layout:return False
+                            fresh=self.detect(layout.frame(raw),False,reader)
+                            return (cue.matches(fresh) and pending_card[2].matches(fresh)
+                                    and time.monotonic()-flow.monthly_time<=8)
+                        result=retry_monthly(identity,cue,layout,self.stop,refresh_card)
+                        if result=='busy':
+                            show('小月卡 · 等待鼠标空闲后复核领取页')
+                        else:
+                            pending_card=None
+                            card_retried.add(cue.kind)
+                            if result in ('sent','restore'):
+                                flow.monthly_time=time.monotonic()
+                                note='原窗口未恢复，请手动切回' if result=='restore' else '等待奖励提示或大世界'
+                                show('小月卡 · 已在前台补点一次，'+note)
+                            elif result=='focus':
+                                return '小月卡 · 游戏未能切至前台，未补点，请手动领取'
+                            else:
+                                show('小月卡 · 窗口、画面或输入已变化，已取消补点')
+                    continue
+                if cue.kind=='connecting':
+                    show('正在连接服务器 · 等待加载')
+                    continue
+                if cue.kind in ('resources','loading'):
+                    # Verified downloads and shader compilation can outlast the
+                    # regular timeout. A frozen loading page still has a limit.
+                    deadline=min(loading_limit,now+300)
+                    if watch and watch[2]=='enter':
+                        watch=now+150,watch[1],'enter'
+                    if cue.kind=='loading':
+                        save('loading',img)
+                        show('游戏正在加载')
+                    else:show('游戏正在下载或校验资源')
+                    continue
+                if cue.kind=='confirm' and flow.restarted:return '重启后再次出现更新提示，已停止重复重启'
+                if not allow_start and cue.kind in ('enter','confirm'):
+                    show('未勾选启动游戏 · 请手动进入游戏，正在持续识别')
+                    continue
+                if not flow.can_send(identity,cue):
+                    if watch:show('等待游戏启动' if watch[2]=='start' else '等待进入大世界')
+                    else:show('等待官方启动器就绪' if launcher else WAIT)
+                    continue
+                if now-captured>1.3 or (not bg and pressed()):continue
+                if cue.kind=='confirm':save('confirm',img)
+                retry=cue.kind=='enter' and flow.pending_enter is not None
+                if not click(identity,cue.point,layout,self.stop,valid,bg):
+                    flow.previous=None
+                    show('窗口状态变化，重新识别' if background else '请保持目标窗口在前台，等待鼠标空闲')
+                    continue
+                now=time.monotonic()
+                flow.mark(identity,cue.kind,now,cue.point)
+                if cue.kind=='confirm':
+                    watch=None
+                    deadline=min(loading_limit,now+300)
+                    show('已确认更新 · 等待游戏重启')
+                elif cue.kind in CARDS:
+                    if bg and not launcher and cue.monthly_days and cue.kind not in card_retried:
+                        pending_card=(identity,layout,cue)
+                    label='点击领取' if cue.kind=='monthly' else '点击空白区域关闭'
+                    watch=now+150,f'小月卡 · 已点「{label}」，仍未确认后续页面','enter'
+                    mode='后台消息' if bg else '前台左键'
+                    target=client_point(layout,tuple(2*v for v in cue.point))
+                    show(f'小月卡 · {mode}已发送至「{label}」{target}，等待确认下一页')
+                elif cue.kind=='reward':
+                    watch=now+150,'已点奖励页继续，尚未确认大世界','enter'
+                    show('已点击奖励页「点击空白处继续」 · 等待大世界')
+                elif cue.kind=='start':
+                    watch=now+72,'已点击启动，但游戏窗口未出现','start'
+                    show('已点击官方启动器 · 等待游戏窗口')
+                else:
+                    watch=now+150,'已点进入，尚未确认大世界','enter'
+                    show(('入口仍在，已补点一次' if retry else '已发送进入游戏操作')+' · 等待大世界')
+            return STOP
+        finally:
+            for cam in cams:cam.close()

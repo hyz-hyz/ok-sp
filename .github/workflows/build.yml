@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: write
+
+    env:
+      PYTHONIOENCODING: 'UTF-8'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Build with PyAppify Action
+        uses: ok-oldking/pyappify-action@b5cdc88a19d855e43e60810f1d93e1638f991323
+        with:
+          version: v2.0.1
+          add_version_name: true
+          package_update: true # HTTP setup and portable ZIP share one update manifest
+
+      - name: Prepare update-only release notes and verify downloads
+        shell: pwsh
+        run: |
+          python -m unittest discover -s .github/scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/scripts/release_notes.py --repo "$env:GITHUB_REPOSITORY" --tag "$env:GITHUB_REF_NAME" --assets pyappify_dist --output release_notes.md
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: release_notes.md
+          fail_on_unmatched_files: true
+          files: pyappify_dist/*
+
+      - name: Upload to Mirror酱
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        run: |
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_uploading.yml -f tag="$GITHUB_REF_NAME"
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note.yml -f tag="$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

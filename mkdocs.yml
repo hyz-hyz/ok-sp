@@ -1,0 +1,48 @@
+site_name: OK-SP · 白银之城助手
+site_description: Windows x64 标准版安装、设置、更新与常见问题。Silver Palace assistant for Windows.
+site_url: https://els00qan.github.io/ok-sp/
+repo_url: https://github.com/Els00Qan/ok-sp
+repo_name: Els00Qan/ok-sp
+edit_uri: edit/main/docs/
+strict: true
+theme:
+  name: material
+  language: zh
+  font: false
+  logo: images/ok-sp.webp
+  favicon: images/ok-sp.webp
+  features:
+    - navigation.tabs
+    - navigation.footer
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: 深色模式
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: deep orange
+      toggle:
+        icon: material/brightness-4
+        name: 浅色模式
+nav:
+  - 首页: index.md
+  - 简体中文:
+      - 安装与设置: zh-CN/index.md
+      - 常见问题: zh-CN/faq.md
+  - English:
+      - Installation and setup: en/index.md
+      - FAQ: en/faq.md
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+extra_css:
+  - stylesheets/extra.css

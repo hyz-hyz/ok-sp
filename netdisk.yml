@@ -1,0 +1,10 @@
+# Stable Windows x64 HTTP installer. Keep the README links in sync.
+mirrors:
+  - label: 百度网盘
+    url: https://pan.baidu.com/s/1bZzuUSgGQz5lQwk7iECnAQ?pwd=xy6b
+  - label: 夸克网盘
+    url: https://pan.quark.cn/s/0c71b7b00bda
+
+qq_groups:
+  - name: OK-sp反馈群
+    url: https://qm.qq.com/q/58wjnODNQI
